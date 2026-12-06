@@ -1,0 +1,335 @@
+diff --git a/Makefile b/Makefile
+index fc1df58..a88cf1e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -10,7 +10,7 @@ KVER ?= $(shell uname -r)
+ KSRC ?= /lib/modules/$(KVER)/build
+ SRC := $(CURDIR)/drivers/gpu/drm/fl2000
+ BUILD := $(CURDIR)/.compat-build
+-HDR := $(KSRC)/include/drm
++HDR := $(firstword $(wildcard $(KSRC)/include/drm /lib/modules/$(KVER)/source/include/drm))
+ 
+ # probe <file> <pattern> <rule>: use compat/<rule> if the pattern is missing
+ probe = $(shell grep -qs '$(2)' $(HDR)/$(1) || echo $(CURDIR)/compat/$(3))
+diff --git a/drivers/gpu/drm/fl2000/fl2000.h b/drivers/gpu/drm/fl2000/fl2000.h
+index 9a8ee79..265ac32 100644
+--- a/drivers/gpu/drm/fl2000/fl2000.h
++++ b/drivers/gpu/drm/fl2000/fl2000.h
+@@ -114,6 +114,7 @@ void fl2000_intr_destroy(struct fl2000_intr *intr);
+ struct fl2000_vga {
+ 	struct drm_encoder encoder;
+ 	struct drm_connector connector;
++	struct regmap *regmap;
+ 	struct i2c_adapter *adapter;
+ 	struct fl2000_intr *intr;
+ 	/* The HDMI transmitter shares the chip's monitor sense with this output */
+@@ -121,8 +122,8 @@ struct fl2000_vga {
+ };
+ 
+ int fl2000_vga_init(struct drm_device *drm, struct fl2000_vga *vga, struct drm_crtc *crtc,
+-		    struct drm_encoder *hdmi_encoder, struct i2c_adapter *adapter,
+-		    struct fl2000_intr *intr);
++		    struct drm_encoder *hdmi_encoder, struct regmap *regmap,
++		    struct i2c_adapter *adapter, struct fl2000_intr *intr);
+ 
+ /* I2C adapter interface creation */
+ struct i2c_adapter *fl2000_i2c_init(struct usb_interface *interface, struct regmap *regmap);
+diff --git a/drivers/gpu/drm/fl2000/fl2000_drm.c b/drivers/gpu/drm/fl2000/fl2000_drm.c
+index 28604a0..b75b43c 100644
+--- a/drivers/gpu/drm/fl2000/fl2000_drm.c
++++ b/drivers/gpu/drm/fl2000/fl2000_drm.c
+@@ -646,7 +646,7 @@ void fl2000_drm_hotplug(struct drm_device *drm, u32 events)
+ 	struct fl2000_device *fdev = to_fl2000_device(drm);
+ 	int idx;
+ 
+-	if (events & FL2000_VGA_STATUS_HDMI_EVENT) {
++	if (fdev->bridge && (events & FL2000_VGA_STATUS_HDMI_EVENT)) {
+ 		int ret = it66121_ack_interrupts(fdev->bridge);
+ 
+ 		if (ret)
+@@ -729,7 +729,8 @@ int fl2000_drm_resume(struct fl2000_device *fdev)
+ 	/* First, as the IT66121 is reached through the FL2000 I2C engine */
+ 	fl2000_regmap_drop_cache(regmap);
+ 
+-	it66121_resume(fdev->bridge);
++	if (fdev->bridge)
++		it66121_resume(fdev->bridge);
+ 
+ 	/* The same order as in fl2000_drm_create() */
+ 	ret = fl2000_chip_setup(fdev);
+@@ -836,14 +837,16 @@ struct fl2000_device *fl2000_drm_create(struct usb_interface *interface, struct
+ 	drm_crtc_helper_add(&fdev->crtc, &fl2000_crtc_helper_funcs);
+ 	fdev->plane.possible_crtcs = drm_crtc_mask(&fdev->crtc);
+ 
+-	/* The FL2000 is programmed from the CRTC; the IT66121 bridge hangs off this encoder */
+-	ret = drmm_encoder_init(drm, &fdev->encoder, NULL, DRM_MODE_ENCODER_NONE, NULL);
+-	if (ret) {
+-		drm_err(drm, "Cannot initialize encoder (%d)\n", ret);
+-		return ERR_PTR(ret);
++	if (bridge) {
++		/* The FL2000 is programmed from the CRTC; the IT66121 bridge hangs off this encoder */
++		ret = drmm_encoder_init(drm, &fdev->encoder, NULL, DRM_MODE_ENCODER_NONE, NULL);
++		if (ret) {
++			drm_err(drm, "Cannot initialize encoder (%d)\n", ret);
++			return ERR_PTR(ret);
++		}
++		fdev->encoder.possible_crtcs = drm_crtc_mask(&fdev->crtc);
++		drm_encoder_helper_add(&fdev->encoder, &fl2000_hdmi_encoder_helper_funcs);
+ 	}
+-	fdev->encoder.possible_crtcs = drm_crtc_mask(&fdev->crtc);
+-	drm_encoder_helper_add(&fdev->encoder, &fl2000_hdmi_encoder_helper_funcs);
+ 
+ 	/* Start streaming interface */
+ 	fdev->stream = fl2000_stream_create(usb_dev);
+@@ -864,27 +867,29 @@ struct fl2000_device *fl2000_drm_create(struct usb_interface *interface, struct
+ 		return ERR_PTR(ret);
+ 	}
+ 
+-	/* The display driver makes the connector, from what the bridge reports */
+-	ret = drm_bridge_attach(&fdev->encoder, bridge, NULL, DRM_BRIDGE_ATTACH_NO_CONNECTOR);
+-	if (ret) {
+-		drm_err(drm, "Cannot attach bridge (%d)\n", ret);
+-		goto err_destroy_intr;
+-	}
++	if (bridge) {
++		/* The display driver makes the connector, from what the bridge reports */
++		ret = drm_bridge_attach(&fdev->encoder, bridge, NULL, DRM_BRIDGE_ATTACH_NO_CONNECTOR);
++		if (ret) {
++			drm_err(drm, "Cannot attach bridge (%d)\n", ret);
++			goto err_destroy_intr;
++		}
+ 
+-	/*
+-	 * The HDMI connector is the generic one of the bridge chain: the IT66121 attached without
+-	 * a connector of its own and reports the hot plug line and the EDID.
+-	 */
+-	connector = drm_bridge_connector_init(drm, &fdev->encoder);
+-	if (IS_ERR(connector)) {
+-		ret = PTR_ERR(connector);
+-		drm_err(drm, "Cannot initialize HDMI connector (%d)\n", ret);
+-		goto err_destroy_intr;
++		/*
++		 * The HDMI connector is the generic one of the bridge chain: the IT66121 attached without
++		 * a connector of its own and reports the hot plug line and the EDID.
++		 */
++		connector = drm_bridge_connector_init(drm, &fdev->encoder);
++		if (IS_ERR(connector)) {
++			ret = PTR_ERR(connector);
++			drm_err(drm, "Cannot initialize HDMI connector (%d)\n", ret);
++			goto err_destroy_intr;
++		}
+ 	}
+ 
+-	/* The VGA output looks at the bridge the HDMI encoder has by now */
+-	ret = fl2000_vga_init(drm, &fdev->vga, &fdev->crtc, &fdev->encoder, adapter,
+-			      fdev->intr);
++	/* The VGA output looks at the bridge the HDMI encoder has by now, if any */
++	ret = fl2000_vga_init(drm, &fdev->vga, &fdev->crtc, bridge ? &fdev->encoder : NULL,
++			      regmap, adapter, fdev->intr);
+ 	if (ret) {
+ 		drm_err(drm, "Cannot initialize VGA output (%d)\n", ret);
+ 		goto err_destroy_intr;
+diff --git a/drivers/gpu/drm/fl2000/fl2000_drv.c b/drivers/gpu/drm/fl2000/fl2000_drv.c
+index adac5ec..96e3ad1 100644
+--- a/drivers/gpu/drm/fl2000/fl2000_drv.c
++++ b/drivers/gpu/drm/fl2000/fl2000_drv.c
+@@ -117,8 +117,11 @@ static int fl2000_probe(struct usb_interface *interface, const struct usb_device
+ 	}
+ 
+ 	devs->bridge = it66121_create(devs->adapter);
+-	if (IS_ERR(devs->bridge))
+-		return PTR_ERR(devs->bridge);
++	if (IS_ERR(devs->bridge)) {
++		if (PTR_ERR(devs->bridge) != -ENXIO && PTR_ERR(devs->bridge) != -ENODEV)
++			return PTR_ERR(devs->bridge);
++		devs->bridge = NULL;
++	}
+ 
+ 	ret = fl2000_claim_interfaces(usb_dev, devs);
+ 	if (ret)
+@@ -139,7 +142,8 @@ err_release_interfaces:
+ 		usb_set_intfdata(usb_ifnum_to_if(usb_dev, i), NULL);
+ 	fl2000_release_interfaces(usb_dev, interface);
+ err_destroy_bridge:
+-	it66121_destroy(devs->bridge);
++	if (devs->bridge)
++		it66121_destroy(devs->bridge);
+ 
+ 	return ret;
+ }
+@@ -157,7 +161,8 @@ static void fl2000_disconnect(struct usb_interface *interface)
+ 		usb_set_intfdata(usb_ifnum_to_if(usb_dev, i), NULL);
+ 
+ 	fl2000_drm_destroy(devs->fdev);
+-	it66121_destroy(devs->bridge);
++	if (devs->bridge)
++		it66121_destroy(devs->bridge);
+ 
+ 	/* Last, as devs goes with interface 0, which may be one of these */
+ 	fl2000_release_interfaces(usb_dev, interface);
+diff --git a/drivers/gpu/drm/fl2000/fl2000_it66121.c b/drivers/gpu/drm/fl2000/fl2000_it66121.c
+index 42d66f6..b8524dc 100644
+--- a/drivers/gpu/drm/fl2000/fl2000_it66121.c
++++ b/drivers/gpu/drm/fl2000/fl2000_it66121.c
+@@ -760,8 +760,8 @@ struct drm_bridge *it66121_create(struct i2c_adapter *adapter)
+ 
+ 	client = it66121_i2c_init(adapter);
+ 	if (IS_ERR(client)) {
+-		dev_err(&adapter->dev, "No IT66121 found (%pe): adapters without one are not supported\n",
+-			client);
++		dev_info(&adapter->dev, "No IT66121 found (%pe): falling back to VGA-only mode\n",
++			 client);
+ 		return ERR_CAST(client);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/fl2000/fl2000_registers.c b/drivers/gpu/drm/fl2000/fl2000_registers.c
+index 661ab24..3701bd0 100644
+--- a/drivers/gpu/drm/fl2000/fl2000_registers.c
++++ b/drivers/gpu/drm/fl2000/fl2000_registers.c
+@@ -102,9 +102,21 @@ int fl2000_set_pll(struct regmap *regmap, struct fl2000_pll *pll)
+  */
+ int fl2000_force_connect(struct regmap *regmap, bool force)
+ {
+-	return regmap_write_bits(regmap, FL2000_VGA_CTRL_REG_ACLK,
+-				 FL2000_VGA_CTRL_ACLK_FORCE_VGA_CONNECT,
+-				 force ? FL2000_VGA_CTRL_ACLK_FORCE_VGA_CONNECT : 0);
++	u32 mask = FL2000_VGA_CTRL_ACLK_FORCE_VGA_CONNECT |
++		   FL2000_VGA_CTRL_ACLK_FORCE_PLL_UP |
++		   FL2000_VGA_CTRL_ACLK_PLL_DAC_PD_NOVGA_EN;
++	u32 val = force ? (FL2000_VGA_CTRL_ACLK_FORCE_VGA_CONNECT |
++			   FL2000_VGA_CTRL_ACLK_FORCE_PLL_UP) :
++			  FL2000_VGA_CTRL_ACLK_PLL_DAC_PD_NOVGA_EN;
++	int ret;
++
++	ret = regmap_write_bits(regmap, FL2000_VGA_CTRL_REG_ACLK, mask, val);
++	if (ret)
++		return ret;
++
++	return regmap_write_bits(regmap, FL2000_VGA_PLL_REG,
++				 FL2000_VGA_PLL_CFG_DAC_PWRDOWN | FL2000_VGA_PLL_FORCE_DAC_PWRUP,
++				 force ? FL2000_VGA_PLL_FORCE_DAC_PWRUP : 0);
+ }
+ 
+ /* Is the chip's monitor sense forced on: then it does not follow any cable */
+diff --git a/drivers/gpu/drm/fl2000/fl2000_vga.c b/drivers/gpu/drm/fl2000/fl2000_vga.c
+index 01e77d1..9387cdc 100644
+--- a/drivers/gpu/drm/fl2000/fl2000_vga.c
++++ b/drivers/gpu/drm/fl2000/fl2000_vga.c
+@@ -48,7 +48,18 @@ static int fl2000_vga_read_block(void *context, u8 *buf, unsigned int block, siz
+  */
+ static enum drm_connector_status fl2000_vga_sense(struct fl2000_vga *vga)
+ {
+-	int ret = fl2000_intr_monitor_connected(vga->intr);
++	int ret;
++
++	/*
++	 * VGA-only dongles (no IT66121 bridge) often leave the analog MONITOR_STATUS sense pin
++	 * unwired, keeping bit 29 stuck at 0 even with a monitor connected. Always report the
++	 * single VGA connector as connected so EDID/fallback modes are offered and the compositor
++	 * drives it.
++	 */
++	if (!vga->hdmi_bridge)
++		return connector_status_connected;
++
++	ret = fl2000_intr_monitor_connected(vga->intr);
+ 
+ 	if (ret < 0)
+ 		return connector_status_unknown;
+@@ -104,6 +115,8 @@ static int fl2000_vga_get_modes(struct drm_connector *connector)
+ 	drm_edid_connector_update(connector, drm_edid);
+ 	if (drm_edid)
+ 		count = drm_edid_connector_add_modes(connector);
++	dev_info(connector->dev->dev, "VGA EDID %s (%d EDID modes)\n",
++		 drm_edid ? "read ok" : "not readable, using VESA fallback modes", count);
+ 	drm_edid_free(drm_edid);
+ 
+ 	if (!count) {
+@@ -149,15 +162,42 @@ static enum drm_mode_status fl2000_vga_encoder_mode_valid(struct drm_encoder *en
+ 	return MODE_OK;
+ }
+ 
++static void fl2000_vga_encoder_atomic_enable(struct drm_encoder *encoder,
++					     struct drm_atomic_commit *state)
++{
++	struct fl2000_vga *vga = container_of(encoder, struct fl2000_vga, encoder);
++	int idx;
++
++	if (!vga->hdmi_bridge && drm_dev_enter(encoder->dev, &idx)) {
++		fl2000_force_connect(vga->regmap, true);
++		drm_dev_exit(idx);
++	}
++}
++
++static void fl2000_vga_encoder_atomic_disable(struct drm_encoder *encoder,
++					      struct drm_atomic_commit *state)
++{
++	struct fl2000_vga *vga = container_of(encoder, struct fl2000_vga, encoder);
++	int idx;
++
++	if (!vga->hdmi_bridge && drm_dev_enter(encoder->dev, &idx)) {
++		fl2000_force_connect(vga->regmap, false);
++		drm_dev_exit(idx);
++	}
++}
++
+ static const struct drm_encoder_helper_funcs fl2000_vga_encoder_helper_funcs = {
+ 	.mode_valid = fl2000_vga_encoder_mode_valid,
++	.atomic_enable = fl2000_vga_encoder_atomic_enable,
++	.atomic_disable = fl2000_vga_encoder_atomic_disable,
+ };
+ 
+ static void fl2000_vga_release(struct drm_device *drm, void *res)
+ {
+ 	struct fl2000_vga *vga = res;
+ 
+-	drm_bridge_put(vga->hdmi_bridge);
++	if (vga->hdmi_bridge)
++		drm_bridge_put(vga->hdmi_bridge);
+ }
+ 
+ /**
+@@ -175,15 +215,16 @@ static void fl2000_vga_release(struct drm_device *drm, void *res)
+  * Return: 0 on success, a negative error code otherwise
+  */
+ int fl2000_vga_init(struct drm_device *drm, struct fl2000_vga *vga, struct drm_crtc *crtc,
+-		    struct drm_encoder *hdmi_encoder, struct i2c_adapter *adapter,
+-		    struct fl2000_intr *intr)
++		    struct drm_encoder *hdmi_encoder, struct regmap *regmap,
++		    struct i2c_adapter *adapter, struct fl2000_intr *intr)
+ {
+ 	u32 clones;
+ 	int ret;
+ 
++	vga->regmap = regmap;
+ 	vga->adapter = adapter;
+ 	vga->intr = intr;
+-	vga->hdmi_bridge = drm_bridge_chain_get_first_bridge(hdmi_encoder);
++	vga->hdmi_bridge = hdmi_encoder ? drm_bridge_chain_get_first_bridge(hdmi_encoder) : NULL;
+ 
+ 	ret = drmm_add_action_or_reset(drm, fl2000_vga_release, vga);
+ 	if (ret)
+@@ -209,15 +250,20 @@ int fl2000_vga_init(struct drm_device *drm, struct fl2000_vga *vga, struct drm_c
+ 	 * The chip raises an event when the monitor comes or goes (fl2000_interrupt.c), but polling
+ 	 * recovers from one that was missed, and it costs a status read every few seconds.
+ 	 */
+-	vga->connector.polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
++	if (vga->hdmi_bridge)
++		vga->connector.polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
+ 
+ 	ret = drm_connector_attach_encoder(&vga->connector, &vga->encoder);
+ 	if (ret)
+ 		return ret;
+ 
+-	clones = drm_encoder_mask(hdmi_encoder) | drm_encoder_mask(&vga->encoder);
+-	hdmi_encoder->possible_clones = clones;
+-	vga->encoder.possible_clones = clones;
++	if (hdmi_encoder) {
++		clones = drm_encoder_mask(hdmi_encoder) | drm_encoder_mask(&vga->encoder);
++		hdmi_encoder->possible_clones = clones;
++		vga->encoder.possible_clones = clones;
++	} else {
++		vga->encoder.possible_clones = drm_encoder_mask(&vga->encoder);
++	}
+ 
+ 	return 0;
+ }

@@ -1,0 +1,35 @@
+*.o
+*.d
+*.cmd
+*.ko
+*.cm
+Module.symvers
+modules.order
+.tmp_versions
+*.mod
+*.mod.c
+*.ur-safe
+.clang-format
+checkpatch.pl
+const_structs.checkpatch
+spelling.txt
+.checkpatch-camelcase.git.*
+.cproject
+.project
+.settings
+.cache.mk
+.vscode-ctags
+.vscode/
+outgoing/
+.compat-build/
+
+# Notes and settings of the coding assistant, kept local
+CLAUDE.md
+.claude/
+
+# Personal study notes
+docs/aprendizaje-fl2000*.pdf
+__pycache__/
+
+# Copies of built modules kept as backups and test candidates
+modules/
